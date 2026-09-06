@@ -23,7 +23,12 @@ with only `.old` and no executable. v1.2.0 fixes that:
    the new one is in place; the helper is a `.bat` written with exact CRLF bytes
    and spawned hidden & detached via `cmd /c` (no VBScript/`wscript.exe`),
 5. every step is logged to `<exe>.update.log`; failures keep the window open with
-   a readable message.
+   a readable message,
+6. the `.bat` stays **100% ASCII** - `cmd.exe` decodes batch files with the OEM
+   codepage, so a UTF-8-written batch mangles non-ASCII install paths (e.g.
+   `C:\...\Gaszähler\...`). The swap paths ride environment variables
+   (`GU_EXE`/`GU_STAGED`/`GU_LOG`), which Windows passes to the child as UTF-16,
+   so unicode paths work on every machine regardless of console codepage.
 
 ## Installation
 
@@ -34,7 +39,7 @@ pip install git+https://github.com/reserve85/github_updater.git
 Or pin to a tag:
 
 ```bash
-pip install git+https://github.com/reserve85/github_updater.git@v1.2.0
+pip install git+https://github.com/reserve85/github_updater.git@v1.2.1
 ```
 
 ## Usage
@@ -115,7 +120,7 @@ ruff check src/ tests/
 python -m pytest tests/ -q
 ```
 
-101 tests cover version semantics, the GitHub check/download flows, every
+105 tests cover version semantics, the GitHub check/download flows, every
 validation- and failure path of the safe apply, exact CRLF helper files, self-
 healing recovery, and - on Windows - a real `cmd /c` swap that proves the batch
 replaces the exe atomically.

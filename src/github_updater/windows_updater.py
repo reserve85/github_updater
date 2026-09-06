@@ -14,7 +14,12 @@ that by:
   ever overwritten by the finished new file,
 * writing an exact-CRLF ``.bat`` (text mode produced ``\\r\\r\\n`` which broke
   the launcher) launched hidden via ``cmd /c`` - no VBScript, no ``wscript``
-  - plus a real ``.update.log``.
+  - plus a real ``.update.log``,
+* keeping that ``.bat`` **100% ASCII**: ``cmd.exe`` decodes batch files with the
+  OEM codepage, so a UTF-8-written batch mangles any non-ASCII install path
+  (e.g. ``Gaszähler``) and every path/redirect silently breaks (v1.2.0 bug). The
+  swap paths travel through environment variables (UTF-16 end-to-end), never
+  through the file's bytes.
 """
 
 from __future__ import annotations
@@ -30,6 +35,17 @@ from github_updater.models import UpdateError
 
 #: Windows-only creation flag (0 on other platforms so the module imports/tests).
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+#: env vars carrying the swap paths into the helper batch. The batch file itself
+#: stays 100% ASCII: cmd.exe decodes .bat files with the OEM codepage (e.g.
+#: chcp 437), so a batch containing a non-ASCII install path - as UTF-8 bytes -
+#: is mis-decoded and every path/redirect in it silently breaks (the v1.2.0 bug).
+#: Env vars are the exception: CreateProcess passes them as UTF-16 and cmd
+#: expands them in memory, so any Unicode path works on any machine regardless
+#: of console codepage.
+ENV_EXE = "GU_EXE"
+ENV_STAGED = "GU_STAGED"
+ENV_LOG = "GU_LOG"
 
 #: a real packaged exe is many MB; anything near-zero is a failed download
 MIN_EXE_SIZE = 1_000_000
@@ -90,8 +106,41 @@ def write_probe(exe: Path) -> None:
             probe.unlink()
         except OSError:
             pass
+def _swap_env(exe: Path, staged: Path, log_path: Path) -> dict[str, str]:
+    """Environment variables the ASCII-only helper batch reads its paths from."""
+    return {
+        ENV_EXE: str(exe),
+        ENV_STAGED: str(staged),
+        ENV_LOG: str(log_path),
+    }
+
+
+def _batch_bytes(content: str) -> bytes:
+    """Encode the helper batch, refusing non-ASCII content.
+
+    ``cmd.exe`` decodes ``.bat`` files with the OEM codepage, so any non-ASCII
+    byte in the file is mis-interpreted and silently breaks every path and
+    redirect. The batch is ASCII by construction (paths flow via env vars); a
+    regression here must fail loudly instead of shipping a broken batch.
+    """
+    try:
+        return content.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise UpdateError(
+            "Update helper batch is not ASCII - this is a github_updater bug"
+        ) from exc
+
+
 def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
     """The helper batch: wait for the process to exit, then swap ``.new`` -> exe.
+
+    The generated text is **pure ASCII**. The swap paths are never embedded in
+    the file - ``cmd.exe`` decodes ``.bat`` files with the OEM codepage (e.g.
+    ``chcp 437``), so a UTF-8-written batch mangles non-ASCII install paths
+    (like ``Gaszähler``) and every path/redirect silently breaks. Instead the
+    batch reads ``%GU_EXE%``, ``%GU_STAGED%`` and ``%GU_LOG%`` from the
+    environment, which Python hands the child as UTF-16 (see
+    :func:`launch_helper`).
 
     The original is never removed before the swap succeeds. Success closes the
     window immediately; failure keeps it open, logs the error to ``.update.log``
@@ -101,7 +150,9 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
     return (
         "@echo off" + r
         + "setlocal EnableExtensions" + r
-        + f'set "LOG={log_path}"' + r
+        # fail fast if the batch is ever run without the env vars Python supplies
+        + "if not defined GU_EXE exit /b 1" + r
+        + 'set "LOG=%GU_LOG%"' + r
         + 'echo [%date% %time%] Update helper started. > "%LOG%"' + r
         + "goto begin" + r
         + ":logmsg" + r
@@ -121,25 +172,25 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
         + "  goto waitloop" + r
         + ")" + r
         + ":postwait" + r
-        + f"call :logmsg Replacing {exe.name} with {staged.name} ..." + r
+        + 'call :logmsg Replacing "%GU_EXE%" with "%GU_STAGED%" ...' + r
         + "set tries=0" + r
         + ":trymove" + r
         + "set /a tries+=1" + r
         + f"if %tries% gtr {MOVE_RETRIES} goto failed" + r
-        + f'move /y "{staged}" "{exe}" >nul 2>&1' + r
+        + 'move /y "%GU_STAGED%" "%GU_EXE%" >nul 2>&1' + r
         + "if errorlevel 1 (" + r
         + "  call :logmsg   File still locked, retrying..." + r
         + f"  waitfor /t {MOVE_RETRY_WAIT_SECONDS} NothingThatWillEverExist >nul 2>&1" + r
         + "  goto trymove" + r
         + ")" + r
-        + f'if not exist "{exe}" goto failed' + r
+        + 'if not exist "%GU_EXE%" goto failed' + r
         + "call :logmsg Update complete - you can now start the new version." + r
-        + f'del /q "{staged}" >nul 2>&1' + r
+        + 'del /q "%GU_STAGED%" >nul 2>&1' + r
         + "goto end" + r
         + ":failed" + r
         + "echo." + r
         + "call :logmsg UPDATE FAILED - your current version is still in place." + r
-        + f"call :logmsg Log written to \"{log_path}\"." + r
+        + 'call :logmsg Log written to "%GU_LOG%".' + r
         + "echo Press any key to close this window ..." + r
         + "pause >nul" + r
         + ":end" + r
@@ -150,18 +201,26 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
     )
 
 
-def launch_helper(batch: Path) -> bool:
+def launch_helper(batch: Path, env: dict[str, str] | None = None) -> bool:
     """Launch the swap batch hidden & detached via ``cmd /c``.
 
     No VBScript/``wscript.exe``: a plain ``cmd /c <batch>`` process is
     created without a console window and fully detached, so it survives the
     app exiting and performs the swap once the PID is gone.
+
+    ``env`` carries the swap paths (``GU_EXE``/``GU_STAGED``/``GU_LOG``) into
+    the ASCII-only batch and is merged over the parent environment, so the
+    non-ASCII install paths never have to be encoded into the ``.bat`` bytes.
     """
+    child_env = os.environ.copy()
+    if env:
+        child_env.update(env)
     try:
         subprocess.Popen(
             ["cmd", "/c", str(batch)],
             close_fds=True,
             cwd=str(Path(tempfile.gettempdir())),
+            env=child_env,
             creationflags=CREATE_NO_WINDOW,
         )
         return True
@@ -191,12 +250,15 @@ def apply_update(downloaded_path: str) -> bool:
 
     log_path = exe.with_name(exe.name + ".update.log")
     batch_path = Path(tempfile.gettempdir()) / f"{exe.stem.lower()}_update.bat"
-    # write_bytes keeps the CRLF exact; text mode would emit \r\r\n
+    # write_bytes keeps the CRLF exact; text mode would emit \r\r\n. The content
+    # is ASCII by construction - paths flow through env vars (see launch_helper),
+    # never through the file bytes - so cmd's OEM-codepage decoding cannot mangle
+    # a non-ASCII install path on any machine.
     batch_path.write_bytes(
-        swap_bat_content(exe, staged, os.getpid(), log_path).encode("utf-8")
+        _batch_bytes(swap_bat_content(exe, staged, os.getpid(), log_path))
     )
 
-    if not launch_helper(batch_path):
+    if not launch_helper(batch_path, env=_swap_env(exe, staged, log_path)):
         try:
             staged.unlink()
         except OSError:

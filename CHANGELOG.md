@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.2.1 (2026-09-06)
+
+### Fix: non-ASCII install paths broke the update swap (silent, invisible helper)
+
+`apply_update()` wrote the swap helper `.bat` as UTF-8, but `cmd.exe` decodes
+batch files with the OEM console codepage (e.g. `chcp 437`). With a non-ASCII
+install path like `C:\...\Gaszähler\...` every path in the batch was
+mis-decoded (`Gaszähler` -> `GaszÃ¤hler`), so the final `move` silently failed -
+no `.update.log` was ever written and the hidden helper hung forever behind
+`pause >nul`, healing itself only when the next app start deleted the staged
+`.new`.
+
+- the generated batch is now **pure ASCII by construction**; the three paths
+  (`GU_EXE`, `GU_STAGED`, `GU_LOG`) are passed via environment variables, which
+  Windows hands to the child as UTF-16 and `cmd` expands in memory - completely
+  codepage-independent, so any Unicode path (umlauts, CJK, ...) works on any
+  machine,
+- `launch_helper()` merges those vars over the parent environment; it still
+  spawns hidden & detached via `cmd /c` (unchanged), 
+- the batch fails fast (`exit /b 1`) if it is ever run without its env vars,
+- writing a batch with non-ASCII bytes is refused with a clear `UpdateError`
+  (regression net, so a future change cannot silently ship a broken batch),
+- new test suite proves an ASCII batch performs a REAL `cmd /c` swap inside a
+  non-ASCII `Gaszähler` folder, plus ASCII-invariance checks for unicode paths.
+
 ## v1.2.0 (2026-08-31)
 
 ### Safety (the reason for this release)

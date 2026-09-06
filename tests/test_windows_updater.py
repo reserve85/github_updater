@@ -7,6 +7,7 @@ actually replaces the exe atomically without leaving only ``.old``.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -107,17 +108,14 @@ class TestSwapBatContent:
         staged = tmp_path / "MeterApp.exe.new"
         log = tmp_path / "MeterApp.exe.update.log"
         content = mod.swap_bat_content(exe, staged, 1, log)
-        assert 'move /y "' in content
-        assert "MeterApp.exe.new" in content
-        assert "MeterApp.exe" in content
+        assert 'move /y "%GU_STAGED%" "%GU_EXE%"' in content
 
     def test_success_marks_complete_and_deletes_staged(self, tmp_path):
         exe = _fake_exe(tmp_path)
         log = exe.with_name("app.exe.update.log")
         content = mod.swap_bat_content(exe, tmp_path / "app.exe.new", 1, log)
         assert "Update complete - you can now start the new version." in content
-        assert 'del /q "' in content
-        assert "app.exe.new" in content
+        assert 'del /q "%GU_STAGED%" >nul 2>&1' in content
 
     def test_failure_keeps_window_open_with_log(self, tmp_path):
         exe = _fake_exe(tmp_path)
@@ -125,7 +123,7 @@ class TestSwapBatContent:
         content = mod.swap_bat_content(exe, tmp_path / "app.exe.new", 1, log)
         assert "UPDATE FAILED" in content
         assert "your current version is still in place" in content
-        assert str(log) in content
+        assert 'set "LOG=%GU_LOG%"' in content
         assert "pause >nul" in content
 
     def test_no_five_second_close_and_detached_self_delete(self, tmp_path):
@@ -148,6 +146,30 @@ class TestSwapBatContent:
         assert b"\r" not in body and b"\n" not in body
 
 
+class TestUnicodeInstallPath:
+    """Regression for the v1.2.0 bug: a non-ASCII install path (the real
+    'C:\\...\\Gaszähler\\...') must never be embedded in the .bat. cmd.exe
+    decodes batch files with the OEM codepage, so the UTF-8 bytes were read as
+    mojibake and every path/redirect broke silently. Paths ride env vars now,
+    so the batch stays pure ASCII on every machine.
+    """
+
+    def test_batch_is_pure_ascii_for_unicode_paths(self, tmp_path):
+        app_dir = tmp_path / "Gaszähler"
+        app_dir.mkdir()
+        exe = app_dir / "GasmeterDownloader.exe"
+        log = exe.with_name(exe.name + ".update.log")
+        content = mod.swap_bat_content(exe, exe.with_name(exe.name + ".new"), 1, log)
+        assert content.isascii(), "the .bat must never contain non-ASCII bytes"
+        assert "Gaszähler" not in content
+        for token in ("%GU_EXE%", "%GU_STAGED%", "%GU_LOG%"):
+            assert token in content
+
+    def test_batch_bytes_refuses_non_ascii(self):
+        with pytest.raises(UpdateError, match="not ASCII"):
+            mod._batch_bytes('set "X=Gaszähler"\r\n')
+
+
 class TestLauncherBatch:
     def test_launch_uses_cmd_c_and_no_window(self, tmp_path):
         batch = tmp_path / "app_update.bat"
@@ -162,6 +184,21 @@ class TestLauncherBatch:
         assert args[2].endswith("app_update.bat")
         kw = popen.call_args.kwargs
         assert kw.get("creationflags") == mod.CREATE_NO_WINDOW
+
+    def test_launch_passes_swap_env_vars(self, tmp_path):
+        batch = tmp_path / "app_update.bat"
+        batch.write_bytes(b"@echo off\r\n")
+        env = {
+            mod.ENV_EXE: str(tmp_path / "MeterApp.exe"),
+            mod.ENV_STAGED: str(tmp_path / "MeterApp.exe.new"),
+            mod.ENV_LOG: str(tmp_path / "MeterApp.exe.update.log"),
+        }
+        with mock.patch("github_updater.windows_updater.subprocess.Popen") as popen:
+            ok = mod.launch_helper(batch, env=env)
+        assert ok is True
+        passed = popen.call_args.kwargs["env"]
+        for key, value in env.items():
+            assert passed[key] == value
 
     def test_launch_failure_raises(self, tmp_path):
         batch = tmp_path / "app_update.bat"
@@ -204,6 +241,10 @@ class TestApplyUpdate:
             ok = mod.apply_update(str(download))
         assert ok is True
         launch.assert_called_once()
+        env = launch.call_args.kwargs.get("env")
+        assert env[mod.ENV_EXE] == str(exe)
+        assert env[mod.ENV_STAGED] == str(tmp_path / "GasmeterDownloader.exe.new")
+        assert env[mod.ENV_LOG] == str(tmp_path / "GasmeterDownloader.exe.update.log")
         staged = tmp_path / "GasmeterDownloader.exe.new"
         assert staged.is_file()
         assert exe.read_bytes() == original  # original never renamed/removed
@@ -277,14 +318,17 @@ class TestRealCmdSwap:
 
         DEAD_PID = 999_999_999  # no such process -> wait loop exits immediately
         content = mod.swap_bat_content(exe, staged, DEAD_PID, log)
+        assert content.isascii()  # the v1.2.1 guarantee: batch stays ASCII
         batch = tmp_path / "swap_test.bat"
-        batch.write_bytes(content.encode("utf-8"))
+        batch.write_bytes(content.encode("ascii"))
+        env = {**os.environ, **mod._swap_env(exe, staged, log)}
 
         proc = subprocess.run(
             ["cmd", "/c", str(batch)],
             capture_output=True,
             text=True,
             timeout=60,
+            env=env,
         )
         assert proc.returncode == 0, f"batch failed: {proc.stdout} {proc.stderr}"
         assert exe.read_bytes() != original
@@ -305,7 +349,8 @@ class TestRealCmdSwap:
         DEAD_PID = 999_999_999
         content = mod.swap_bat_content(exe, staged, DEAD_PID, log)
         batch = tmp_path / "keep_fail.bat"
-        batch.write_bytes(content.encode("utf-8"))
+        batch.write_bytes(content.encode("ascii"))
+        env = {**os.environ, **mod._swap_env(exe, staged, log)}
 
         # The move retries then gives up; 'pause' would hang, so feed newline
         subprocess.run(
@@ -314,10 +359,49 @@ class TestRealCmdSwap:
             capture_output=True,
             text=True,
             timeout=30,
+            env=env,
         )
         assert exe.read_bytes() == original  # never renamed/removed
         assert log.is_file()
         assert "UPDATE FAILED" in log.read_text()
+
+    def test_batch_swaps_inside_non_ascii_folder(self, tmp_path):
+        """Exact Gasmeter-Downloader scenario: the install folder is 'Gaszähler'.
+
+        A UTF-8-written batch with the literal path used to be mis-decoded by
+        cmd's OEM codepage and the move silently failed. With the ASCII batch +
+        env vars, the real ``cmd /c`` must swap ``.new`` over the exe.
+        """
+        app_dir = tmp_path / "Gaszähler"
+        app_dir.mkdir()
+        exe = _fake_exe(app_dir)
+        original = exe.read_bytes()
+        staged = app_dir / "GasmeterDownloader.exe.new"
+        staged.write_bytes(b"MZ" + b"NEWDATA" * 2000)
+        log = app_dir / "GasmeterDownloader.exe.update.log"
+
+        DEAD_PID = 999_999_999
+        content = mod.swap_bat_content(exe, staged, DEAD_PID, log)
+        assert content.isascii(), "the fix: no non-ASCII bytes in the batch"
+        batch = tmp_path / "swap_unicode.bat"
+        batch.write_bytes(content.encode("ascii"))
+        env = {**os.environ, **mod._swap_env(exe, staged, log)}
+
+        proc = subprocess.run(
+            ["cmd", "/c", str(batch)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+        assert proc.returncode == 0, f"batch failed: {proc.stdout} {proc.stderr}"
+        assert exe.read_bytes() != original  # replaced by the staged content
+        assert exe.read_bytes()[:2] == b"MZ"
+        assert not staged.exists()
+        assert log.is_file()
+        assert "Update complete" in log.read_text()
+
+
 class TestApplyRecovery:
     def test_apply_restores_broken_old_state_first(self, tmp_path):
         """A leftover .old with no exe (v0.x crash) must be restored up front."""
