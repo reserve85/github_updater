@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.2.2 (2026-09-14)
 
 ### Fix: immediately reopening the app no longer beats the update swap
 
