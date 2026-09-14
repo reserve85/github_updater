@@ -49,11 +49,22 @@ ENV_LOG = "GU_LOG"
 
 #: a real packaged exe is many MB; anything near-zero is a failed download
 MIN_EXE_SIZE = 1_000_000
-#: retries for the atomic move after the process exits (30 * 2 s = 60 s)
+#: retries for the atomic move after the process exits; the total backoff is
+#: MOVE_RETRIES * MOVE_RETRY_WAIT_SECONDS (= 30 s worst case), so the helper
+#: survives multi-second transient locks (anti-virus scans, Windows teardown).
 MOVE_RETRIES = 30
-MOVE_RETRY_WAIT_SECONDS = 2
-#: max seconds to wait for the old process to exit (30 * 1 s)
-WAIT_FOR_EXIT_LIMIT = 30
+#: gap between move retries. cmd.exe has no reliable sub-second sleep - the
+#: ``waitfor /t`` timer accepts integer seconds only (0 and fractions exit
+#: rc 1 without delaying) - so 1 s is the fastest safe backoff that still
+#: copes with several-second locks. (Was 2 s; halved in the fast-reopen fix.)
+MOVE_RETRY_WAIT_SECONDS = 1
+#: how many probes the sleep-free wait-for-exit loop runs before giving up.
+#: Each ``tasklist | find`` iteration already pays ~0.1-0.15 s to spawn the
+#: two child processes, so 300 probes is a ~30-45 s wall-clock budget (parity
+#: with the historic 30 s cap). Because the loop never sleeps, a normal
+#: restart (``os._exit``) is detected within ~0.1 s - far faster than a human
+#: can reopen the app, which is what made the old 1 s polling lose that race.
+WAIT_FOR_EXIT_PROBES = 300
 
 
 def _current_exe() -> Path | None:
@@ -131,6 +142,20 @@ def _batch_bytes(content: str) -> bytes:
         ) from exc
 
 
+def _sleep_line(seconds: int) -> str:
+    """A batch line that waits ~``seconds`` (whole seconds; 0 = no delay).
+
+    ``cmd.exe`` has no reliable sub-second sleep: the ``waitfor /t`` timer
+    accepts integer seconds only - ``/t 0`` and fractions (e.g. ``/t 0.5``)
+    exit rc 1 *without* delaying. Any value below 1 s therefore becomes a
+    no-op ``rem``, keeping the batch valid under test speed-ups
+    (``MOVE_RETRY_WAIT_SECONDS = 0``) instead of an invalid ``waitfor`` line.
+    """
+    if seconds < 1:
+        return "rem no wait between retries"
+    return f"waitfor /t {int(seconds)} NothingThatWillEverExist >nul 2>&1"
+
+
 def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
     """The helper batch: wait for the process to exit, then swap ``.new`` -> exe.
 
@@ -145,6 +170,14 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
     The original is never removed before the swap succeeds. Success closes the
     window immediately; failure keeps it open, logs the error to ``.update.log``
     and tells the user the current version is still in place.
+
+    The wait-for-exit loop is **sleep-free**: each ``tasklist | find``
+    iteration already pays ~0.1 s to spawn the two child processes, which
+    paces the loop while keeping detection latency near zero. The swap thus
+    completes within ~0.1-0.2 s of the old process exiting - faster than a
+    human can reopen the app, which was the "update not done yet" failure
+    (the old batch polled every full second and lost the race to an immediate
+    restart, which then deleted the still-staged ``.new`` at startup).
     """
     r = "\r\n"
     return (
@@ -162,15 +195,14 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
         + ":begin" + r
         + "" + r
         + f"call :logmsg Waiting for process {pid} to exit..." + r
-        + "set waitloops=0" + r
+        # sleep-free probe loop: the tasklist|find spawn cost (~0.1 s) paces it;
+        # a restart is detected ~0.1 s after the process exits (fast-reopen fix)
+        + "set probes=0" + r
         + ":waitloop" + r
-        + "set /a waitloops+=1" + r
-        + f"if %waitloops% gtr {WAIT_FOR_EXIT_LIMIT} goto postwait" + r
+        + "set /a probes+=1" + r
+        + f"if %probes% gtr {WAIT_FOR_EXIT_PROBES} goto postwait" + r
         + f'tasklist /fi "PID eq {pid}" | find "{pid}" >nul 2>&1' + r
-        + "if not errorlevel 1 (" + r
-        + "  waitfor /t 1 NothingThatWillEverExist >nul 2>&1" + r
-        + "  goto waitloop" + r
-        + ")" + r
+        + "if not errorlevel 1 goto waitloop" + r
         + ":postwait" + r
         + 'call :logmsg Replacing "%GU_EXE%" with "%GU_STAGED%" ...' + r
         + "set tries=0" + r
@@ -180,7 +212,7 @@ def swap_bat_content(exe: Path, staged: Path, pid: int, log_path: Path) -> str:
         + 'move /y "%GU_STAGED%" "%GU_EXE%" >nul 2>&1' + r
         + "if errorlevel 1 (" + r
         + "  call :logmsg   File still locked, retrying..." + r
-        + f"  waitfor /t {MOVE_RETRY_WAIT_SECONDS} NothingThatWillEverExist >nul 2>&1" + r
+        + f"  {_sleep_line(MOVE_RETRY_WAIT_SECONDS)}" + r
         + "  goto trymove" + r
         + ")" + r
         + 'if not exist "%GU_EXE%" goto failed' + r

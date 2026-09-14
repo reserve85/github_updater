@@ -103,6 +103,35 @@ class TestSwapBatContent:
         assert '| find "12345"' in content
         assert "tasklist" in content
 
+    def test_wait_loop_is_sleep_free_to_beat_fast_reopen(self, tmp_path):
+        """The wait loop must NOT sleep between probes.
+
+        Sleep-free probing detects the process exit within ~0.1 s (the
+        tasklist|find spawn cost) instead of one full second later, so the
+        swap beats an immediately reopened app - the old ``waitfor /t 1``
+        between probes is exactly what lost the fast-reopen race.
+        """
+        exe = _fake_exe(tmp_path)
+        log = exe.with_name("app.exe.update.log")
+        content = mod.swap_bat_content(exe, tmp_path / "app.exe.new", 12345, log)
+        wait_loop = content.split(":postwait")[0]
+        assert "waitfor" not in wait_loop
+        assert f"gtr {mod.WAIT_FOR_EXIT_PROBES} goto postwait" in wait_loop
+
+    def test_move_retry_uses_fastest_reliable_sleep(self, tmp_path):
+        """cmd's smallest reliable sleep is ``waitfor /t 1`` (integer seconds
+        only) - the retry backoff must use that value, never 0 or fractions
+        which fail rc 1 without delaying.
+        """
+        exe = _fake_exe(tmp_path, "MeterApp.exe")
+        log = tmp_path / "MeterApp.exe.update.log"
+        content = mod.swap_bat_content(exe, tmp_path / "MeterApp.exe.new", 1, log)
+        assert (
+            f"waitfor /t {mod.MOVE_RETRY_WAIT_SECONDS} NothingThatWillEverExist"
+            in content
+        )
+        assert "waitfor /t 0" not in content
+
     def test_moves_staged_to_exe(self, tmp_path):
         exe = _fake_exe(tmp_path, "MeterApp.exe")
         staged = tmp_path / "MeterApp.exe.new"
@@ -144,6 +173,27 @@ class TestSwapBatContent:
         assert b"\r\r\n" not in raw, "strict CRLF - \\r\\r\\n breaks cmd/VBScript"
         body = raw.replace(b"\r\n", b"")
         assert b"\r" not in body and b"\n" not in body
+
+
+class TestSleepLine:
+    def test_positive_seconds_emits_waitfor(self):
+        assert (
+            mod._sleep_line(1)
+            == "waitfor /t 1 NothingThatWillEverExist >nul 2>&1"
+        )
+
+    def test_zero_emits_noop_rem(self):
+        assert mod._sleep_line(0) == "rem no wait between retries"
+        assert "waitfor" not in mod._sleep_line(0)
+
+    def test_fractional_emits_noop_rem(self):
+        # cmd rejects `waitfor /t 0.5` (rc 1, no delay) - the helper must
+        # never emit that silently-broken line for a sub-second value.
+        assert mod._sleep_line(0.5) == "rem no wait between retries"
+        assert "waitfor" not in mod._sleep_line(0.5)
+
+    def test_line_is_pure_ascii(self):
+        assert mod._sleep_line(5).isascii()
 
 
 class TestUnicodeInstallPath:
@@ -339,7 +389,7 @@ class TestRealCmdSwap:
 
     def test_failure_leaves_original_intact(self, tmp_path, monkeypatch):
         """If the staged file is missing, the ORIGINAL exe stays in place."""
-        # speed up the retry loop for the test (no 60 s wait)
+        # speed up the retry loop for the test (no backoff between retries)
         monkeypatch.setattr(mod, "MOVE_RETRIES", 2)
         monkeypatch.setattr(mod, "MOVE_RETRY_WAIT_SECONDS", 0)
         exe = _fake_exe(tmp_path, "KeepApp.exe")

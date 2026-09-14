@@ -120,7 +120,7 @@ ruff check src/ tests/
 python -m pytest tests/ -q
 ```
 
-105 tests cover version semantics, the GitHub check/download flows, every
+110 tests cover version semantics, the GitHub check/download flows, every
 validation- and failure path of the safe apply, exact CRLF helper files, self-
 healing recovery, and - on Windows - a real `cmd /c` swap that proves the batch
 replaces the exe atomically.

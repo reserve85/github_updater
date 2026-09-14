@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fix: immediately reopening the app no longer beats the update swap
+
+The detached helper polled for the old process to exit once per second and
+waited 2 s between move retries, so the swap could lag *seconds* behind the app
+closing. Reopening the app immediately started the OLD exe, whose startup
+cleanup (`clean_old_files()`) deleted the still-staged `.new` before the helper
+could move it - the update then "was not done yet" and failed.
+
+- the wait-for-exit loop is now **sleep-free**: each `tasklist | find` probe
+  already pays its own ~0.1-0.15 s process-spawn cost, which paces the loop
+  while keeping detection latency near zero. A normal restart (`os._exit`) is
+  detected and swapped within ~0.1-0.2 s - far faster than any human reopen,
+- the move-retry backoff drops from 2 s to 1 s (the fastest *reliable* `cmd`
+  sleep; `waitfor /t` rejects fractions); the worst-case backoff is halved from
+  60 s to 30 s,
+- the batch sleep line is factored into one ASCII `_sleep_line()` helper so a
+  future 0/fractional value can never silently produce a broken `waitfor`.
+
 ## v1.2.1 (2026-09-06)
 
 ### Fix: non-ASCII install paths broke the update swap (silent, invisible helper)
