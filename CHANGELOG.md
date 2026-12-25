@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.3.0 (2026-12-25)
+
+### New: unattended updates, identical in every app
+
+`github_updater.qt.AutoUpdater` (PySide6 and PyQt6) runs the whole flow without a
+question: check at startup and every 4 hours, download, verify, install, close
+the app and start the new version.
+
+- running work is never interrupted: the app reports when it is busy, and an open
+  dialog or recent user input postpones the restart; an update that is still
+  waiting is installed when the app is closed,
+- the download no longer blocks the user interface,
+- `apply_update(path, restart=True)` lets the helper start the app again, with
+  the working directory of the old process and without its PyInstaller
+  environment,
+- **rollback**: the helper keeps the previous exe until the new version reports
+  that it runs, and restores it if the new version does not start,
+- a version that could not be installed is retried after 24 hours and at most
+  three times, so a broken release cannot cause an update/restart loop,
+- a release whose exe is still being uploaded is ignored until it is complete.
+
+### Fixes
+
+- truncated downloads are detected, and the SHA-256 reported by GitHub (and the
+  one published in the release notes, if any) is verified,
+- the GitHub token is no longer forwarded to the storage host on redirects,
+- a failed swap no longer leaves an invisible helper process waiting for a key,
+- helpers of two apps running at the same time no longer cancel each other's
+  waiting times (`waitfor` signal names are unique now),
+- downloaded files are removed from the temp folder.
+
 ## v1.2.2 (2026-09-14)
 
 ### Fix: immediately reopening the app no longer beats the update swap

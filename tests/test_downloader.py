@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +25,7 @@ def _make_resp(content: bytes, content_length: int | None = None):
 def _fake_mkstemp(path: str):
     """Return a REAL (fd, path) pair so the code's ``os.close(fd)`` works."""
 
-    def _mkstemp(suffix=""):
+    def _mkstemp(prefix="", suffix=""):
         fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
         return fd, path
 
@@ -104,3 +105,29 @@ class TestDownloadUpdate:
             downloader.download_update("http://x/TestApp.exe", "github_pat_xyz", APP_NAME)
             req = m.call_args[0][0]
         assert req.get_header("Authorization") == "Bearer github_pat_xyz"
+
+
+class TestVerification:
+    def _download(self, tmp_path, monkeypatch, content, **kwargs):
+        target = tmp_path / "dl.exe"
+        length = kwargs.pop("content_length", None)
+        monkeypatch.setattr(downloader.tempfile, "mkstemp", _fake_mkstemp(str(target)))
+        with patch("github_updater.downloader.urlopen") as m:
+            m.return_value = _make_resp(content, content_length=length)
+            result = downloader.download_update("http://x/a.exe", "", APP_NAME, **kwargs)
+        return result, target
+
+    def test_matching_checksum_is_accepted(self, tmp_path, monkeypatch):
+        digest = hashlib.sha256(b"MZdata").hexdigest().upper()
+        result, _ = self._download(tmp_path, monkeypatch, b"MZdata", sha256=digest)
+        assert result.path
+
+    def test_wrong_checksum_is_discarded(self, tmp_path, monkeypatch):
+        result, target = self._download(tmp_path, monkeypatch, b"MZdata", sha256="0" * 64)
+        assert "Checksum" in result.error
+        assert not target.exists()
+
+    def test_truncated_download_is_discarded(self, tmp_path, monkeypatch):
+        result, target = self._download(tmp_path, monkeypatch, b"MZdata", content_length=99)
+        assert "incomplete" in result.error
+        assert not target.exists()

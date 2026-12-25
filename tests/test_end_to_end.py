@@ -117,4 +117,4 @@ class TestEndToEndFlow:
 
         # 5) temp helper (bat) was cleaned up; no NEW vbs is left behind
         temp = Path(__import__("tempfile").gettempdir())
-        assert not (temp / "frozenapp_update.bat").exists()
+        assert not (temp / f"frozenapp_update_{proc.pid}.bat").exists()

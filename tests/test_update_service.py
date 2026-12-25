@@ -115,7 +115,7 @@ class TestApplyUpdate:
     @mock.patch("github_updater.update_service._apply", return_value=True)
     def test_delegates(self, apply):
         assert _svc().apply_update("/tmp/a.exe") is True
-        apply.assert_called_once_with("/tmp/a.exe")
+        apply.assert_called_once_with("/tmp/a.exe", restart=False)
 
     @mock.patch(
         "github_updater.update_service._apply",

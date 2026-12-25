@@ -18,6 +18,9 @@ class UpdateCheckResult:
     download_url: str = ""
     release_notes: str = ""
     error: str = ""
+    asset_name: str = ""  # file name of the asset behind download_url
+    asset_size: int = 0  # bytes; 0 when GitHub does not report it
+    sha256: str = ""  # checksum GitHub computed for the uploaded asset
 
     def as_dict(self) -> dict[str, str | bool]:
         """Back-compat bridge: the exact dict shape returned by v1.x."""

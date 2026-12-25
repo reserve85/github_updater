@@ -10,8 +10,9 @@ from __future__ import annotations
 import json
 import logging
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
+from github_updater.http import auth_headers, urlopen
 from github_updater.models import UpdateCheckResult
 from github_updater.semantics import is_newer
 
@@ -36,12 +37,8 @@ def check_for_update(
     headers = {
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": app_name,
+        **auth_headers(token),
     }
-    if token:
-        if token.startswith("github_pat"):
-            headers["Authorization"] = f"Bearer {token}"
-        else:
-            headers["Authorization"] = f"token {token}"
 
     url = GITHUB_API.format(owner=owner, repo=repo)
     try:
@@ -52,7 +49,8 @@ def check_for_update(
         tag = data.get("tag_name", "")
         latest = tag.lstrip("v")
         release_notes = data.get("body", "")
-        download_url = _select_asset_url(data)
+        asset = _select_asset(data)
+        download_url = asset.get("url", "") if asset else data.get("zipball_url", "")
 
         has_update = is_newer(latest, current_version)
         return UpdateCheckResult(
@@ -61,6 +59,9 @@ def check_for_update(
             download_url=download_url,
             release_notes=release_notes,
             error="",
+            asset_name=asset.get("name", ""),
+            asset_size=int(asset.get("size") or 0),
+            sha256=_sha256_digest(asset),
         )
     except URLError as exc:
         return UpdateCheckResult(error=f"Network error: {exc.reason}")
@@ -69,13 +70,20 @@ def check_for_update(
         return UpdateCheckResult(error=str(exc))
 
 
-def _select_asset_url(release_data: dict) -> str:
-    """First matching asset URL: ``.exe`` -> ``.zip`` -> ``zipball_url``."""
-    assets = release_data.get("assets", []) or []
-    for asset in assets:
-        if asset.get("name", "").endswith(".exe"):
-            return asset.get("url", "")
-    for asset in assets:
-        if asset.get("name", "").endswith(".zip"):
-            return asset.get("url", "")
-    return release_data.get("zipball_url", "")
+def _select_asset(release_data: dict) -> dict:
+    """First completely uploaded asset: ``.exe`` -> ``.zip`` -> nothing (``{}``)."""
+    assets = [
+        asset
+        for asset in release_data.get("assets") or []
+        if asset.get("state", "uploaded") == "uploaded"
+    ]
+    for suffix in (".exe", ".zip"):
+        for asset in assets:
+            if asset.get("name", "").lower().endswith(suffix):
+                return asset
+    return {}
+
+
+def _sha256_digest(asset: dict) -> str:
+    algorithm, _, value = (asset.get("digest") or "").partition(":")
+    return value.lower() if algorithm == "sha256" else ""

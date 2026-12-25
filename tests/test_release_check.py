@@ -137,22 +137,31 @@ class TestCheckForUpdate:
         assert result.has_update is False
 
 
-class TestSelectAssetUrl:
+class TestSelectAsset:
+    def _url(self, assets, **release):
+        data = {"tag_name": "v2.0.0", "body": "", "assets": assets, **release}
+        result, _ = _check(release=data)
+        return result.download_url
+
     def test_exe_wins(self):
-        assert release_check._select_asset_url(
-            {"assets": [{"name": "a.zip", "url": "z"}, {"name": "a.exe", "url": "e"}]}
-        ) == "e"
+        assert self._url([{"name": "a.zip", "url": "z"}, {"name": "a.exe", "url": "e"}]) == "e"
 
     def test_zip_fallback(self):
-        assert release_check._select_asset_url(
-            {"assets": [{"name": "a.zip", "url": "z"}]}
-        ) == "z"
+        assert self._url([{"name": "a.zip", "url": "z"}]) == "z"
 
     def test_zipball_fallback(self):
-        assert release_check._select_asset_url({"assets": [], "zipball_url": "zb"}) == "zb"
+        assert self._url([], zipball_url="zb") == "zb"
 
     def test_empty(self):
-        assert release_check._select_asset_url({}) == ""
+        assert self._url([]) == ""
+
+    def test_unfinished_upload_is_ignored(self):
+        assert self._url([{"name": "a.exe", "url": "e", "state": "starter"}]) == ""
+
+    def test_asset_details_are_reported(self):
+        asset = {"name": "a.exe", "url": "e", "size": 7, "digest": "sha256:ABC"}
+        result, _ = _check(release={"tag_name": "v2.0.0", "assets": [asset]})
+        assert (result.asset_name, result.asset_size, result.sha256) == ("a.exe", 7, "abc")
 
 
 class TestGitHubApiConstant:

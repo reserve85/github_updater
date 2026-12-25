@@ -127,7 +127,7 @@ class TestSwapBatContent:
         log = tmp_path / "MeterApp.exe.update.log"
         content = mod.swap_bat_content(exe, tmp_path / "MeterApp.exe.new", 1, log)
         assert (
-            f"waitfor /t {mod.MOVE_RETRY_WAIT_SECONDS} NothingThatWillEverExist"
+            f"waitfor /t {mod.MOVE_RETRY_WAIT_SECONDS} GithubUpdater{os.getpid()}"
             in content
         )
         assert "waitfor /t 0" not in content
@@ -143,17 +143,17 @@ class TestSwapBatContent:
         exe = _fake_exe(tmp_path)
         log = exe.with_name("app.exe.update.log")
         content = mod.swap_bat_content(exe, tmp_path / "app.exe.new", 1, log)
-        assert "Update complete - you can now start the new version." in content
+        assert "Update complete." in content
         assert 'del /q "%GU_STAGED%" >nul 2>&1' in content
 
-    def test_failure_keeps_window_open_with_log(self, tmp_path):
+    def test_failure_is_logged_and_never_waits_for_a_key(self, tmp_path):
         exe = _fake_exe(tmp_path)
         log = exe.with_name("app.exe.update.log")
         content = mod.swap_bat_content(exe, tmp_path / "app.exe.new", 1, log)
         assert "UPDATE FAILED" in content
         assert "your current version is still in place" in content
         assert 'set "LOG=%GU_LOG%"' in content
-        assert "pause >nul" in content
+        assert "pause" not in content  # the helper is invisible, nobody could press a key
 
     def test_no_five_second_close_and_detached_self_delete(self, tmp_path):
         exe = _fake_exe(tmp_path)
@@ -179,7 +179,7 @@ class TestSleepLine:
     def test_positive_seconds_emits_waitfor(self):
         assert (
             mod._sleep_line(1)
-            == "waitfor /t 1 NothingThatWillEverExist >nul 2>&1"
+            == f"waitfor /t 1 GithubUpdater{os.getpid()} >nul 2>&1"
         )
 
     def test_zero_emits_noop_rem(self):
@@ -402,10 +402,9 @@ class TestRealCmdSwap:
         batch.write_bytes(content.encode("ascii"))
         env = {**os.environ, **mod._swap_env(exe, staged, log)}
 
-        # The move retries then gives up; 'pause' would hang, so feed newline
         subprocess.run(
             ["cmd", "/c", str(batch)],
-            input="\n",
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -466,3 +465,88 @@ class TestApplyRecovery:
         assert ok is True
         assert exe.is_file()  # restored backup present again
         assert not (tmp_path / "app.exe.old").exists()
+
+
+@on_windows
+class TestCleanChildEnv:
+    def test_removes_traces_of_the_running_bundle(self, monkeypatch):
+        bundle = r"C:\Temp\_MEI123"
+        monkeypatch.setattr("sys._MEIPASS", bundle, raising=False)
+        monkeypatch.setenv("_PYI_ARCHIVE_FILE", "x")
+        monkeypatch.setenv("_MEIPASS2", bundle)
+        monkeypatch.setenv("QT_PLUGIN_PATH", bundle + r"\PySide6\plugins")
+        monkeypatch.setenv("PATH", os.pathsep.join([bundle, r"C:\Windows"]))
+        env = mod._clean_child_env()
+        assert "_PYI_ARCHIVE_FILE" not in env
+        assert "_MEIPASS2" not in env
+        assert "QT_PLUGIN_PATH" not in env
+        assert env["PATH"] == r"C:\Windows"
+        assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+@on_windows
+class TestRealRestart:
+    """The helper restarts the app and rolls back a version that does not run."""
+
+    SYSTEM = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+
+    def _run(self, tmp_path, monkeypatch, *, staged_exists=True, confirm=False):
+        monkeypatch.setattr(mod, "START_GRACE_SECONDS", 1)
+        monkeypatch.setattr(mod, "MOVE_RETRIES", 2)
+        monkeypatch.setattr(mod, "MOVE_RETRY_WAIT_SECONDS", 0)
+        folder = tmp_path / "Gaszähler (x86) & Co"
+        folder.mkdir()
+        exe = folder / "App.exe"
+        old = (self.SYSTEM / "hostname.exe").read_bytes()
+        new = (self.SYSTEM / "whoami.exe").read_bytes()
+        exe.write_bytes(old)
+        staged = folder / "App.exe.new"
+        if staged_exists:
+            staged.write_bytes(new)
+        log = folder / "App.exe.update.log"
+        pending = folder / "App.exe.update.pending"
+        if not confirm:  # a running new version would delete it
+            pending.write_text("2.0.0")
+        batch = tmp_path / "restart.bat"
+        content = mod.swap_bat_content(exe, staged, 999_999_999, log, restart=True)
+        batch.write_bytes(mod._batch_bytes(content))
+        subprocess.run(
+            ["cmd", "/c", str(batch)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            env={**os.environ, **mod._swap_env(exe, staged, log)},
+        )
+        return exe.read_bytes(), old, new, log.read_text(errors="replace")
+
+    def test_confirmed_version_stays(self, tmp_path, monkeypatch):
+        current, _, new, log = self._run(tmp_path, monkeypatch, confirm=True)
+        assert current == new
+        assert "ROLLED BACK" not in log
+
+    def test_version_that_never_reports_is_rolled_back(self, tmp_path, monkeypatch):
+        current, old, _, log = self._run(tmp_path, monkeypatch)
+        assert current == old
+        assert "ROLLED BACK" in log
+
+    def test_failed_swap_keeps_the_old_version(self, tmp_path, monkeypatch):
+        current, old, _, log = self._run(tmp_path, monkeypatch, staged_exists=False)
+        assert current == old
+        assert "UPDATE FAILED" in log
+
+
+@on_windows
+def test_parallel_helpers_do_not_shorten_each_others_waits(monkeypatch):
+    """Two apps may update at the same time; every wait must last its second."""
+    import time
+
+    lines = []
+    for pid in (111, 222):
+        monkeypatch.setattr(mod.os, "getpid", lambda value=pid: value)
+        lines.append(mod._sleep_line(1).split(" >nul")[0])
+    started = time.time()
+    first = subprocess.Popen(lines[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    second = subprocess.Popen(lines[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    second.wait()
+    assert time.time() - started > 0.8
+    first.wait()

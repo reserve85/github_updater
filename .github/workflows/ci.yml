@@ -23,7 +23,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e . ruff pytest
+      - name: Install both Qt bindings
+        if: runner.os == 'Windows'
+        run: pip install PySide6-Essentials PyQt6
       - name: Ruff lint
         run: ruff check src/ tests/
       - name: Run tests
         run: python -m pytest tests/ -q
+      - name: Run Qt tests with the second binding
+        if: runner.os == 'Windows'
+        run: python -m pytest tests/test_qt.py -q
+        env:
+          GU_TEST_QT: PyQt6
